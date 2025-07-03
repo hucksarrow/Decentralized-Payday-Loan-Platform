@@ -8,6 +8,11 @@
 (define-constant ERR_INVALID_INCOME (err u106))
 (define-constant ERR_LOAN_OVERDUE (err u107))
 (define-constant ERR_ALREADY_REPAID (err u108))
+(define-constant CREDIT_SCORE_EXCELLENT u800)
+(define-constant CREDIT_SCORE_GOOD u600)
+(define-constant CREDIT_SCORE_FAIR u400)
+(define-constant CREDIT_SCORE_POOR u200)
+(define-constant CREDIT_SCORE_DEFAULT u500)
 
 (define-data-var total-loans-issued uint u0)
 (define-data-var total-amount-loaned uint u0)
@@ -23,7 +28,7 @@
     interest-rate: uint,
     repaid: bool,
     income-verified: uint,
-    created-at: uint
+    created-at: uint,
   }
 )
 
@@ -32,7 +37,7 @@
   {
     monthly-income: uint,
     last-updated: uint,
-    verification-count: uint
+    verification-count: uint,
   }
 )
 
@@ -47,8 +52,14 @@
 )
 
 ;; Helper function to get minimum of two values
-(define-read-only (min-uint (a uint) (b uint))
-  (if (<= a b) a b)
+(define-read-only (min-uint
+    (a uint)
+    (b uint)
+  )
+  (if (<= a b)
+    a
+    b
+  )
 )
 
 (define-public (add-income-verifier (verifier principal))
@@ -65,84 +76,78 @@
   )
 )
 
-(define-public (verify-income (user principal) (monthly-income uint))
-  (let (
-    (verifier-data (map-get? income-verifiers { verifier: tx-sender }))
-    (current-data (default-to 
-      { monthly-income: u0, last-updated: u0, verification-count: u0 }
-      (map-get? user-income { user: user })
-    ))
+(define-public (verify-income
+    (user principal)
+    (monthly-income uint)
   )
+  (let (
+      (verifier-data (map-get? income-verifiers { verifier: tx-sender }))
+      (current-data (default-to {
+        monthly-income: u0,
+        last-updated: u0,
+        verification-count: u0,
+      }
+        (map-get? user-income { user: user })
+      ))
+    )
     (asserts! (is-some verifier-data) ERR_UNAUTHORIZED)
     (asserts! (get authorized (unwrap-panic verifier-data)) ERR_UNAUTHORIZED)
     (asserts! (> monthly-income u0) ERR_INVALID_INCOME)
-    (ok (map-set user-income 
-      { user: user }
-      {
-        monthly-income: monthly-income,
-        last-updated: stacks-block-height,
-        verification-count: (+ (get verification-count current-data) u1)
-      }
-    ))
+    (ok (map-set user-income { user: user } {
+      monthly-income: monthly-income,
+      last-updated: stacks-block-height,
+      verification-count: (+ (get verification-count current-data) u1),
+    }))
   )
 )
 
 (define-public (provide-liquidity)
   (let (
-    (amount (stx-get-balance tx-sender))
-    (current-pool (default-to u0 (get amount (map-get? loan-pool { provider: tx-sender }))))
-  )
+      (amount (stx-get-balance tx-sender))
+      (current-pool (default-to u0 (get amount (map-get? loan-pool { provider: tx-sender }))))
+    )
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
-    (ok (map-set loan-pool 
-      { provider: tx-sender }
-      { amount: (+ current-pool amount) }
-    ))
+    (ok (map-set loan-pool { provider: tx-sender } { amount: (+ current-pool amount) }))
   )
 )
 
 (define-public (withdraw-liquidity (amount uint))
   (let (
-    (current-pool (default-to u0 (get amount (map-get? loan-pool { provider: tx-sender }))))
-    (contract-balance (stx-get-balance (as-contract tx-sender)))
-  )
+      (current-pool (default-to u0 (get amount (map-get? loan-pool { provider: tx-sender }))))
+      (contract-balance (stx-get-balance (as-contract tx-sender)))
+    )
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (asserts! (<= amount current-pool) ERR_INSUFFICIENT_FUNDS)
     (asserts! (<= amount contract-balance) ERR_INSUFFICIENT_FUNDS)
     (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
-    (ok (map-set loan-pool 
-      { provider: tx-sender }
-      { amount: (- current-pool amount) }
-    ))
+    (ok (map-set loan-pool { provider: tx-sender } { amount: (- current-pool amount) }))
   )
 )
 
 (define-public (request-loan (amount uint))
   (let (
-    (existing-loan (map-get? loans { borrower: tx-sender }))
-    (income-data (map-get? user-income { user: tx-sender }))
-    (monthly-income (get monthly-income (unwrap! income-data ERR_INVALID_INCOME)))
-    (max-loan-amount (/ (* monthly-income (var-get max-loan-to-income-ratio)) u10000))
-    (interest-rate (calculate-interest-rate monthly-income amount))
-    (contract-balance (stx-get-balance (as-contract tx-sender)))
-  )
+      (existing-loan (map-get? loans { borrower: tx-sender }))
+      (income-data (map-get? user-income { user: tx-sender }))
+      (monthly-income (get monthly-income (unwrap! income-data ERR_INVALID_INCOME)))
+      (max-loan-amount (/ (* monthly-income (var-get max-loan-to-income-ratio)) u10000))
+      (interest-rate (calculate-interest-rate monthly-income amount))
+      (contract-balance (stx-get-balance (as-contract tx-sender)))
+    )
     (asserts! (is-none existing-loan) ERR_LOAN_EXISTS)
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (asserts! (<= amount max-loan-amount) ERR_INVALID_AMOUNT)
     (asserts! (>= contract-balance amount) ERR_INSUFFICIENT_FUNDS)
     (asserts! (> monthly-income u0) ERR_INVALID_INCOME)
     (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
-    (map-set loans
-      { borrower: tx-sender }
-      {
-        amount: amount,
-        due-date: (+ stacks-block-height (var-get loan-duration-blocks)),
-        interest-rate: interest-rate,
-        repaid: false,
-        income-verified: monthly-income,
-        created-at: stacks-block-height
-      }
-    )
+    (map-set loans { borrower: tx-sender } {
+      amount: amount,
+      due-date: (+ stacks-block-height (var-get loan-duration-blocks)),
+      interest-rate: interest-rate,
+      repaid: false,
+      income-verified: monthly-income,
+      created-at: stacks-block-height,
+    })
     (var-set total-loans-issued (+ (var-get total-loans-issued) u1))
     (var-set total-amount-loaned (+ (var-get total-amount-loaned) amount))
     (ok amount)
@@ -151,41 +156,41 @@
 
 (define-public (repay-loan)
   (let (
-    (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
-    (principal-amount (get amount loan-data))
-    (interest-amount (/ (* principal-amount (get interest-rate loan-data)) u10000))
-    (total-repayment (+ principal-amount interest-amount))
-    (platform-fee (/ (* interest-amount (var-get platform-fee-rate)) u10000))
-    (borrower-balance (stx-get-balance tx-sender))
-  )
+      (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
+      (principal-amount (get amount loan-data))
+      (interest-amount (/ (* principal-amount (get interest-rate loan-data)) u10000))
+      (total-repayment (+ principal-amount interest-amount))
+      (platform-fee (/ (* interest-amount (var-get platform-fee-rate)) u10000))
+      (borrower-balance (stx-get-balance tx-sender))
+    )
     (asserts! (not (get repaid loan-data)) ERR_ALREADY_REPAID)
     (asserts! (>= borrower-balance total-repayment) ERR_INSUFFICIENT_FUNDS)
-    (try! (stx-transfer? (- total-repayment platform-fee) tx-sender (as-contract tx-sender)))
+    (try! (stx-transfer? (- total-repayment platform-fee) tx-sender
+      (as-contract tx-sender)
+    ))
     (try! (stx-transfer? platform-fee tx-sender CONTRACT_OWNER))
-    (map-set loans
-      { borrower: tx-sender }
-      (merge loan-data { repaid: true })
-    )
+    (map-set loans { borrower: tx-sender } (merge loan-data { repaid: true }))
     (ok total-repayment)
   )
 )
 
 (define-public (liquidate-loan (borrower principal))
   (let (
-    (loan-data (unwrap! (map-get? loans { borrower: borrower }) ERR_NO_LOAN))
-    (due-date (get due-date loan-data))
-  )
+      (loan-data (unwrap! (map-get? loans { borrower: borrower }) ERR_NO_LOAN))
+      (due-date (get due-date loan-data))
+    )
     (asserts! (not (get repaid loan-data)) ERR_ALREADY_REPAID)
     (asserts! (> stacks-block-height due-date) ERR_LOAN_NOT_DUE)
-    (map-set loans
-      { borrower: borrower }
-      (merge loan-data { repaid: true })
-    )
+    (map-set loans { borrower: borrower } (merge loan-data { repaid: true }))
     (ok true)
   )
 )
 
-(define-public (update-platform-settings (fee-rate uint) (max-ratio uint) (duration uint))
+(define-public (update-platform-settings
+    (fee-rate uint)
+    (max-ratio uint)
+    (duration uint)
+  )
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (var-set platform-fee-rate fee-rate)
@@ -210,29 +215,34 @@
     contract-balance: (stx-get-balance (as-contract tx-sender)),
     fee-rate: (var-get platform-fee-rate),
     max-ratio: (var-get max-loan-to-income-ratio),
-    loan-duration: (var-get loan-duration-blocks)
+    loan-duration: (var-get loan-duration-blocks),
   }
 )
 
-(define-read-only (calculate-interest-rate (monthly-income uint) (loan-amount uint))
-  (let (
-    (base-rate u1000)
-    (risk-multiplier (/ (* loan-amount u1000) monthly-income))
+(define-read-only (calculate-interest-rate
+    (monthly-income uint)
+    (loan-amount uint)
   )
+  (let (
+      (base-rate u1000)
+      (risk-multiplier (/ (* loan-amount u1000) monthly-income))
+    )
     (+ base-rate (min-uint risk-multiplier u2000))
   )
 )
 
 (define-read-only (get-max-loan-amount (user principal))
   (match (map-get? user-income { user: user })
-    income-data (/ (* (get monthly-income income-data) (var-get max-loan-to-income-ratio)) u10000)
+    income-data (/ (* (get monthly-income income-data) (var-get max-loan-to-income-ratio))
+      u10000
+    )
     u0
   )
 )
 
 (define-read-only (is-loan-overdue (borrower principal))
   (match (map-get? loans { borrower: borrower })
-    loan-data (and 
+    loan-data (and
       (not (get repaid loan-data))
       (> stacks-block-height (get due-date loan-data))
     )
@@ -243,9 +253,9 @@
 (define-read-only (calculate-repayment-amount (borrower principal))
   (match (map-get? loans { borrower: borrower })
     loan-data (let (
-      (principal-amount (get amount loan-data))
-      (interest-amount (/ (* principal-amount (get interest-rate loan-data)) u10000))
-    )
+        (principal-amount (get amount loan-data))
+        (interest-amount (/ (* principal-amount (get interest-rate loan-data)) u10000))
+      )
       (some (+ principal-amount interest-amount))
     )
     none
@@ -254,4 +264,161 @@
 
 (define-read-only (get-liquidity-provider-balance (provider principal))
   (default-to u0 (get amount (map-get? loan-pool { provider: provider })))
+)
+
+(define-map user-credit-score
+  { user: principal }
+  {
+    score: uint,
+    total-loans: uint,
+    successful-repayments: uint,
+    late-payments: uint,
+    defaults: uint,
+    last-updated: uint,
+  }
+)
+
+(define-public (initialize-credit-score (user principal))
+  (let ((existing-score (map-get? user-credit-score { user: user })))
+    (asserts! (is-none existing-score) (err u109))
+    (ok (map-set user-credit-score { user: user } {
+      score: CREDIT_SCORE_DEFAULT,
+      total-loans: u0,
+      successful-repayments: u0,
+      late-payments: u0,
+      defaults: u0,
+      last-updated: stacks-block-height,
+    }))
+  )
+)
+
+(define-public (update-credit-score-on-repayment
+    (borrower principal)
+    (was-late bool)
+  )
+  (let (
+      (current-score (default-to {
+        score: CREDIT_SCORE_DEFAULT,
+        total-loans: u0,
+        successful-repayments: u0,
+        late-payments: u0,
+        defaults: u0,
+        last-updated: u0,
+      }
+        (map-get? user-credit-score { user: borrower })
+      ))
+      (new-score (calculate-new-credit-score current-score true was-late false))
+    )
+    (ok (map-set user-credit-score { user: borrower } {
+      score: new-score,
+      total-loans: (+ (get total-loans current-score) u1),
+      successful-repayments: (+ (get successful-repayments current-score) u1),
+      late-payments: (+ (get late-payments current-score)
+        (if was-late
+          u1
+          u0
+        )),
+      defaults: (get defaults current-score),
+      last-updated: stacks-block-height,
+    }))
+  )
+)
+
+(define-public (update-credit-score-on-default (borrower principal))
+  (let (
+      (current-score (default-to {
+        score: CREDIT_SCORE_DEFAULT,
+        total-loans: u0,
+        successful-repayments: u0,
+        late-payments: u0,
+        defaults: u0,
+        last-updated: u0,
+      }
+        (map-get? user-credit-score { user: borrower })
+      ))
+      (new-score (calculate-new-credit-score current-score false false true))
+    )
+    (ok (map-set user-credit-score { user: borrower } {
+      score: new-score,
+      total-loans: (+ (get total-loans current-score) u1),
+      successful-repayments: (get successful-repayments current-score),
+      late-payments: (get late-payments current-score),
+      defaults: (+ (get defaults current-score) u1),
+      last-updated: stacks-block-height,
+    }))
+  )
+)
+
+(define-read-only (calculate-new-credit-score
+    (current-data {
+      score: uint,
+      total-loans: uint,
+      successful-repayments: uint,
+      late-payments: uint,
+      defaults: uint,
+      last-updated: uint,
+    })
+    (repaid bool)
+    (was-late bool)
+    (defaulted bool)
+  )
+  (let (
+      (base-score (get score current-data))
+      (repayment-bonus (if repaid
+        u20
+        u0
+      ))
+      (late-penalty (if was-late
+        u10
+        u0
+      ))
+      (default-penalty (if defaulted
+        u100
+        u0
+      ))
+      (calculated-score (+ (- base-score late-penalty default-penalty) repayment-bonus))
+    )
+    (if (> calculated-score u1000)
+      u1000
+      calculated-score
+    )
+  )
+)
+
+(define-read-only (get-credit-score-multiplier (user principal))
+  (let (
+      (score-data (map-get? user-credit-score { user: user }))
+      (score (get score (unwrap! score-data (ok u10000))))
+    )
+    (ok (if (>= score CREDIT_SCORE_EXCELLENT)
+      u8000
+      (if (>= score CREDIT_SCORE_GOOD)
+        u9000
+        (if (>= score CREDIT_SCORE_FAIR)
+          u10000
+          (if (>= score CREDIT_SCORE_POOR)
+            u11000
+            u12000
+          )
+        )
+      )
+    ))
+  )
+)
+
+(define-read-only (get-user-credit-score (user principal))
+  (map-get? user-credit-score { user: user })
+)
+
+(define-read-only (calculate-credit-adjusted-interest
+    (monthly-income uint)
+    (loan-amount uint)
+    (user principal)
+  )
+  (let (
+      (base-rate (calculate-interest-rate monthly-income loan-amount))
+      (credit-multiplier (unwrap! (get-credit-score-multiplier user) base-rate))
+    )
+    (/ (* base-rate credit-multiplier) u10000)
+  )
 )
