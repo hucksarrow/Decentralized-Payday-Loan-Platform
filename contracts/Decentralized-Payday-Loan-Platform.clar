@@ -20,6 +20,10 @@
 (define-data-var max-loan-to-income-ratio uint u3000)
 (define-data-var loan-duration-blocks uint u2016)
 
+(define-data-var referral-reward-pool uint u0)
+(define-data-var referrer-reward-amount uint u1000000)
+(define-data-var referee-reward-amount uint u500000)
+
 (define-map loans
   { borrower: principal }
   {
@@ -421,4 +425,108 @@
     )
     (/ (* base-rate credit-multiplier) u10000)
   )
+)
+
+(define-map referral-codes
+  { code: (string-ascii 8) }
+  { referrer: principal }
+)
+
+(define-map user-referrals
+  { referrer: principal }
+  { 
+    total-referrals: uint,
+    successful-referrals: uint,
+    total-rewards-earned: uint,
+  }
+)
+
+(define-map referral-relationships
+  { referee: principal }
+  {
+    referrer: principal,
+    reward-claimed: bool,
+    referral-date: uint,
+  }
+)
+
+(define-public (fund-referral-pool (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set referral-reward-pool (+ (var-get referral-reward-pool) amount))
+    (ok amount)
+  )
+)
+
+(define-public (register-referral-code (code (string-ascii 8)))
+  (begin
+    (asserts! (is-none (map-get? referral-codes { code: code })) (err u110))
+    (map-set referral-codes { code: code } { referrer: tx-sender })
+    (map-set user-referrals { referrer: tx-sender } 
+      (default-to { total-referrals: u0, successful-referrals: u0, total-rewards-earned: u0 }
+        (map-get? user-referrals { referrer: tx-sender })))
+    (ok true)
+  )
+)
+
+(define-public (use-referral-code (code (string-ascii 8)))
+  (let (
+      (referrer-data (unwrap! (map-get? referral-codes { code: code }) (err u111)))
+      (referrer (get referrer referrer-data))
+      (existing-relationship (map-get? referral-relationships { referee: tx-sender }))
+    )
+    (asserts! (is-none existing-relationship) (err u112))
+    (asserts! (not (is-eq referrer tx-sender)) (err u113))
+    (map-set referral-relationships { referee: tx-sender } {
+      referrer: referrer,
+      reward-claimed: false,
+      referral-date: stacks-block-height,
+    })
+    (let ((current-stats (unwrap-panic (map-get? user-referrals { referrer: referrer }))))
+      (map-set user-referrals { referrer: referrer }
+        (merge current-stats { total-referrals: (+ (get total-referrals current-stats) u1) })))
+    (ok referrer)
+  )
+)
+
+(define-public (claim-referral-rewards (referee principal))
+  (let (
+      (relationship (unwrap! (map-get? referral-relationships { referee: referee }) (err u114)))
+      (referrer (get referrer relationship))
+      (referee-loan (map-get? loans { borrower: referee }))
+      (pool-balance (var-get referral-reward-pool))
+      (referrer-reward (var-get referrer-reward-amount))
+      (referee-reward (var-get referee-reward-amount))
+      (total-needed (+ referrer-reward referee-reward))
+    )
+    (asserts! (not (get reward-claimed relationship)) (err u115))
+    (asserts! (is-some referee-loan) ERR_NO_LOAN)
+    (asserts! (get repaid (unwrap-panic referee-loan)) (err u116))
+    (asserts! (>= pool-balance total-needed) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? referrer-reward tx-sender referrer)))
+    (try! (as-contract (stx-transfer? referee-reward tx-sender referee)))
+    
+    (map-set referral-relationships { referee: referee }
+      (merge relationship { reward-claimed: true }))
+    
+    (var-set referral-reward-pool (- pool-balance total-needed))
+    
+    (let ((referrer-stats (unwrap-panic (map-get? user-referrals { referrer: referrer }))))
+      (map-set user-referrals { referrer: referrer }
+        (merge referrer-stats { 
+          successful-referrals: (+ (get successful-referrals referrer-stats) u1),
+          total-rewards-earned: (+ (get total-rewards-earned referrer-stats) referrer-reward)
+        })))
+    (ok { referrer-reward: referrer-reward, referee-reward: referee-reward })
+  )
+)
+
+(define-read-only (get-referral-stats (user principal))
+  (map-get? user-referrals { referrer: user })
+)
+
+(define-read-only (get-referral-pool-balance)
+  (var-get referral-reward-pool)
 )
