@@ -14,6 +14,16 @@
 (define-constant CREDIT_SCORE_POOR u200)
 (define-constant CREDIT_SCORE_DEFAULT u500)
 
+(define-constant ERR_RENEWAL_NOT_ALLOWED (err u200))
+(define-constant ERR_TOO_EARLY_TO_RENEW (err u201))
+(define-constant ERR_MAX_RENEWALS_REACHED (err u202))
+(define-constant ERR_RENEWAL_FEE_INSUFFICIENT (err u203))
+
+(define-data-var max-renewals-per-loan uint u2)
+(define-data-var renewal-fee-base uint u1000000)
+(define-data-var renewal-window-blocks uint u144)
+
+
 (define-data-var total-loans-issued uint u0)
 (define-data-var total-amount-loaned uint u0)
 (define-data-var platform-fee-rate uint u500)
@@ -529,4 +539,97 @@
 
 (define-read-only (get-referral-pool-balance)
   (var-get referral-reward-pool)
+)
+
+(define-map loan-renewals
+  { borrower: principal }
+  {
+    renewal-count: uint,
+    last-renewal-block: uint,
+    original-amount: uint,
+    total-fees-paid: uint,
+  }
+)
+
+(define-public (request-loan-renewal)
+  (let (
+      (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
+      (credit-data (map-get? user-credit-score { user: tx-sender }))
+      (renewal-data (default-to {
+        renewal-count: u0,
+        last-renewal-block: u0,
+        original-amount: u0,
+        total-fees-paid: u0,
+      } (map-get? loan-renewals { borrower: tx-sender })))
+      (due-date (get due-date loan-data))
+      (blocks-until-due (- due-date stacks-block-height))
+      (credit-score (get score (unwrap! credit-data (ok u500))))
+      (renewal-fee (calculate-renewal-fee credit-score (get renewal-count renewal-data)))
+      (borrower-balance (stx-get-balance tx-sender))
+    )
+    (asserts! (not (get repaid loan-data)) ERR_ALREADY_REPAID)
+    (asserts! (<= blocks-until-due (var-get renewal-window-blocks)) ERR_TOO_EARLY_TO_RENEW)
+    (asserts! (< (get renewal-count renewal-data) (var-get max-renewals-per-loan)) ERR_MAX_RENEWALS_REACHED)
+    (asserts! (>= credit-score CREDIT_SCORE_POOR) ERR_RENEWAL_NOT_ALLOWED)
+    (asserts! (>= borrower-balance renewal-fee) ERR_RENEWAL_FEE_INSUFFICIENT)
+    
+    (try! (stx-transfer? renewal-fee tx-sender CONTRACT_OWNER))
+    
+    (map-set loans { borrower: tx-sender } (merge loan-data {
+      due-date: (+ due-date (var-get loan-duration-blocks)),
+    }))
+    
+    (map-set loan-renewals { borrower: tx-sender } {
+      renewal-count: (+ (get renewal-count renewal-data) u1),
+      last-renewal-block: stacks-block-height,
+      original-amount: (get amount loan-data),
+      total-fees-paid: (+ (get total-fees-paid renewal-data) renewal-fee),
+    })
+    
+    (ok renewal-fee)
+  )
+)
+
+(define-read-only (calculate-renewal-fee
+    (credit-score uint)
+    (renewal-count uint)
+  )
+  (let (
+      (base-fee (var-get renewal-fee-base))
+      (score-multiplier (if (>= credit-score CREDIT_SCORE_GOOD)
+        u8000
+        (if (>= credit-score CREDIT_SCORE_FAIR)
+          u10000
+          u12000
+        )
+      ))
+      (renewal-penalty (+ u10000 (* renewal-count u2000)))
+    )
+    (/ (* base-fee score-multiplier renewal-penalty) u100000000)
+  )
+)
+
+(define-read-only (is-renewal-eligible (borrower principal))
+  (match (map-get? loans { borrower: borrower })
+    loan-data (let (
+        (renewal-data (map-get? loan-renewals { borrower: borrower }))
+        (credit-data (map-get? user-credit-score { user: borrower }))
+        (due-date (get due-date loan-data))
+        (blocks-until-due (- due-date stacks-block-height))
+        (renewal-count (get renewal-count (default-to { renewal-count: u0, last-renewal-block: u0, original-amount: u0, total-fees-paid: u0 } renewal-data)))
+        (credit-score (get score (default-to { score: u500, total-loans: u0, successful-repayments: u0, late-payments: u0, defaults: u0, last-updated: u0 } credit-data)))
+      )
+      (and
+        (not (get repaid loan-data))
+        (<= blocks-until-due (var-get renewal-window-blocks))
+        (< renewal-count (var-get max-renewals-per-loan))
+        (>= credit-score CREDIT_SCORE_POOR)
+      )
+    )
+    false
+  )
+)
+
+(define-read-only (get-renewal-details (borrower principal))
+  (map-get? loan-renewals { borrower: borrower })
 )
