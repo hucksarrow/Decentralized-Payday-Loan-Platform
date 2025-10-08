@@ -19,6 +19,15 @@
 (define-constant ERR_MAX_RENEWALS_REACHED (err u202))
 (define-constant ERR_RENEWAL_FEE_INSUFFICIENT (err u203))
 
+(define-constant ERR_NOT_INSURED (err u300))
+(define-constant ERR_CLAIM_ALREADY_FILED (err u301))
+(define-constant ERR_INSURANCE_POOL_DEPLETED (err u302))
+(define-constant ERR_CLAIM_NOT_VERIFIED (err u303))
+
+(define-data-var insurance-pool-balance uint u0)
+(define-data-var insurance-premium-rate uint u200)
+(define-data-var max-claim-percentage uint u5000)
+
 (define-data-var max-renewals-per-loan uint u2)
 (define-data-var renewal-fee-base uint u1000000)
 (define-data-var renewal-window-blocks uint u144)
@@ -632,4 +641,120 @@
 
 (define-read-only (get-renewal-details (borrower principal))
   (map-get? loan-renewals { borrower: borrower })
+)
+
+(define-map loan-insurance
+  { borrower: principal }
+  {
+    insured: bool,
+    premium-paid: uint,
+    claim-filed: bool,
+    claim-amount: uint,
+  }
+)
+
+(define-map insurance-claims
+  { borrower: principal }
+  {
+    verified-by: (optional principal),
+    claim-reason: (string-ascii 100),
+    verification-date: uint,
+    approved: bool,
+  }
+)
+
+(define-public (purchase-loan-insurance)
+  (let (
+      (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
+      (loan-amount (get amount loan-data))
+      (premium (/ (* loan-amount (var-get insurance-premium-rate)) u10000))
+      (borrower-balance (stx-get-balance tx-sender))
+    )
+    (asserts! (not (get repaid loan-data)) ERR_ALREADY_REPAID)
+    (asserts! (>= borrower-balance premium) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    (var-set insurance-pool-balance (+ (var-get insurance-pool-balance) premium))
+    
+    (ok (map-set loan-insurance { borrower: tx-sender } {
+      insured: true,
+      premium-paid: premium,
+      claim-filed: false,
+      claim-amount: u0,
+    }))
+  )
+)
+
+(define-public (file-insurance-claim (reason (string-ascii 100)))
+  (let (
+      (insurance-data (unwrap! (map-get? loan-insurance { borrower: tx-sender }) ERR_NOT_INSURED))
+      (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
+    )
+    (asserts! (get insured insurance-data) ERR_NOT_INSURED)
+    (asserts! (not (get claim-filed insurance-data)) ERR_CLAIM_ALREADY_FILED)
+    (asserts! (not (get repaid loan-data)) ERR_ALREADY_REPAID)
+    
+    (map-set insurance-claims { borrower: tx-sender } {
+      verified-by: none,
+      claim-reason: reason,
+      verification-date: u0,
+      approved: false,
+    })
+    
+    (ok (map-set loan-insurance { borrower: tx-sender }
+      (merge insurance-data { claim-filed: true })))
+  )
+)
+
+(define-public (verify-insurance-claim (borrower principal) (approve bool))
+  (let (
+      (verifier-data (map-get? income-verifiers { verifier: tx-sender }))
+      (claim-data (unwrap! (map-get? insurance-claims { borrower: borrower }) (err u304)))
+    )
+    (asserts! (is-some verifier-data) ERR_UNAUTHORIZED)
+    (asserts! (get authorized (unwrap-panic verifier-data)) ERR_UNAUTHORIZED)
+    
+    (ok (map-set insurance-claims { borrower: borrower } {
+      verified-by: (some tx-sender),
+      claim-reason: (get claim-reason claim-data),
+      verification-date: stacks-block-height,
+      approved: approve,
+    }))
+  )
+)
+
+(define-public (process-insurance-payout)
+  (let (
+      (insurance-data (unwrap! (map-get? loan-insurance { borrower: tx-sender }) ERR_NOT_INSURED))
+      (claim-data (unwrap! (map-get? insurance-claims { borrower: tx-sender }) ERR_CLAIM_NOT_VERIFIED))
+      (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
+      (loan-amount (get amount loan-data))
+      (payout (/ (* loan-amount (var-get max-claim-percentage)) u10000))
+      (pool-balance (var-get insurance-pool-balance))
+    )
+    (asserts! (get approved claim-data) ERR_CLAIM_NOT_VERIFIED)
+    (asserts! (>= pool-balance payout) ERR_INSURANCE_POOL_DEPLETED)
+    
+    (try! (as-contract (stx-transfer? payout tx-sender tx-sender)))
+    (var-set insurance-pool-balance (- pool-balance payout))
+    
+    (ok (map-set loan-insurance { borrower: tx-sender }
+      (merge insurance-data { claim-amount: payout })))
+  )
+)
+
+(define-read-only (get-insurance-details (borrower principal))
+  (map-get? loan-insurance { borrower: borrower })
+)
+
+(define-read-only (get-claim-status (borrower principal))
+  (map-get? insurance-claims { borrower: borrower })
+)
+
+(define-read-only (get-insurance-pool-stats)
+  {
+    pool-balance: (var-get insurance-pool-balance),
+    premium-rate: (var-get insurance-premium-rate),
+    max-claim-percentage: (var-get max-claim-percentage),
+  }
 )
