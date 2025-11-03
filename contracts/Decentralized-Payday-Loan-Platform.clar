@@ -24,6 +24,12 @@
 (define-constant ERR_INSURANCE_POOL_DEPLETED (err u302))
 (define-constant ERR_CLAIM_NOT_VERIFIED (err u303))
 
+(define-constant ERR_NOT_EARLY (err u400))
+(define-constant ERR_EARLY_REPAYMENT_CLAIMED (err u401))
+
+(define-data-var early-repayment-discount-rate uint u2000)
+(define-data-var early-repayment-threshold-blocks uint u1008)
+
 (define-data-var insurance-pool-balance uint u0)
 (define-data-var insurance-premium-rate uint u200)
 (define-data-var max-claim-percentage uint u5000)
@@ -757,4 +763,79 @@
     premium-rate: (var-get insurance-premium-rate),
     max-claim-percentage: (var-get max-claim-percentage),
   }
+)
+
+(define-map early-repayment-history
+  { borrower: principal }
+  {
+    total-early-repayments: uint,
+    total-discount-earned: uint,
+    last-early-repayment: uint,
+  }
+)
+
+(define-public (repay-loan-early)
+  (let (
+      (loan-data (unwrap! (map-get? loans { borrower: tx-sender }) ERR_NO_LOAN))
+      (principal-amount (get amount loan-data))
+      (due-date (get due-date loan-data))
+      (created-at (get created-at loan-data))
+      (blocks-remaining (- due-date stacks-block-height))
+      (total-duration (- due-date created-at))
+      (base-interest (/ (* principal-amount (get interest-rate loan-data)) u10000))
+      (discount (calculate-early-repayment-discount blocks-remaining total-duration base-interest))
+      (adjusted-interest (- base-interest discount))
+      (total-repayment (+ principal-amount adjusted-interest))
+      (platform-fee (/ (* adjusted-interest (var-get platform-fee-rate)) u10000))
+      (history (default-to {
+        total-early-repayments: u0,
+        total-discount-earned: u0,
+        last-early-repayment: u0,
+      } (map-get? early-repayment-history { borrower: tx-sender })))
+    )
+    (asserts! (not (get repaid loan-data)) ERR_ALREADY_REPAID)
+    (asserts! (> blocks-remaining (var-get early-repayment-threshold-blocks)) ERR_NOT_EARLY)
+    (asserts! (>= (stx-get-balance tx-sender) total-repayment) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (stx-transfer? (- total-repayment platform-fee) tx-sender (as-contract tx-sender)))
+    (try! (stx-transfer? platform-fee tx-sender CONTRACT_OWNER))
+    
+    (map-set loans { borrower: tx-sender } (merge loan-data { repaid: true }))
+    (map-set early-repayment-history { borrower: tx-sender } {
+      total-early-repayments: (+ (get total-early-repayments history) u1),
+      total-discount-earned: (+ (get total-discount-earned history) discount),
+      last-early-repayment: stacks-block-height,
+    })
+    
+    (ok { total-paid: total-repayment, discount-saved: discount })
+  )
+)
+
+(define-read-only (calculate-early-repayment-discount
+    (blocks-remaining uint)
+    (total-duration uint)
+    (base-interest uint)
+  )
+  (let (
+      (early-percentage (/ (* blocks-remaining u10000) total-duration))
+      (discount-rate (var-get early-repayment-discount-rate))
+    )
+    (/ (* (* base-interest early-percentage) discount-rate) u100000000)
+  )
+)
+
+(define-read-only (get-early-repayment-stats (borrower principal))
+  (map-get? early-repayment-history { borrower: borrower })
+)
+
+(define-public (update-early-repayment-settings
+    (discount-rate uint)
+    (threshold-blocks uint)
+  )
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (var-set early-repayment-discount-rate discount-rate)
+    (var-set early-repayment-threshold-blocks threshold-blocks)
+    (ok true)
+  )
 )
